@@ -34,17 +34,44 @@ pub unsafe fn resume(ctx: *mut c_void, a: usize) -> bool {
     true
 }
 /// The same on ARM64: behind the head of a ucontext and room for 1024 signals come the address of the fault, x0 to x30, sp, pc and the flags, then a list of
-/// what else there is, and Linux puts the registers for numbers first.
+/// what else there is. The registers for numbers are looked for in it: nothing promises where they are.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn resume(ctx: *mut c_void, a: usize) -> bool {
     let g = (ctx as usize + 184) as *mut u64;
-    let mut r = trap::Regs { gp: std::array::from_fn(|k| *g.add(k)), sp: *g.add(31), ip: *g.add(32), flags: *g.add(33), v: (ctx as usize + 480) as *mut [u64; 2] };
+    // the list has 4096 bytes and starts at 464: the flags end at 184 + 34 * 8 = 456, and it lies on a multiple of 16
+    let v = fpsimd((ctx as usize + 464) as *const u8, 4096);
+    // translated code may have to read them, and there is nothing to read
+    if v.is_null() { return false; }
+    let mut r = trap::Regs { gp: std::array::from_fn(|k| *g.add(k)), sp: *g.add(31), ip: *g.add(32), flags: *g.add(33), v };
     if !trap::fault(&mut r, a as u64) { return false; }
     for (k, v) in r.gp.iter().enumerate() { *g.add(k) = *v; }
     *g.add(31) = r.sp;
     *g.add(32) = r.ip;
     *g.add(33) = r.flags;
     true
+}
+/// Where v0 is in that list of `len` bytes, or null. Each record starts with what it is and how long it is, 4 bytes each; one of zeros ends the list.
+/// One kind of record leads to more of the list elsewhere, which is followed once, so that no circle goes on forever.
+#[cfg(any(target_arch = "aarch64", test))]
+unsafe fn fpsimd(mut buf: *const u8, mut len: usize) -> *mut [u64; 2] {
+    let (mut at, mut more) = (0, true);
+    while len - at >= 8 {
+        let p = buf.add(at);
+        let (magic, size) = (*(p as *const u32), *(p.add(4) as *const u32) as usize);
+        if size < 8 || size & 15 != 0 || size > len - at { break; }
+        match magic {
+            // behind the head two words of state, then v0 to v31
+            0x4650_8001 if size >= 528 => return p.add(16) as *mut [u64; 2],
+            // behind the head where the rest is and how long it is
+            0x4558_5401 if more && size >= 24 => {
+                let (next, n) = (*(p.add(8) as *const u64) as usize as *const u8, *(p.add(16) as *const u32) as usize);
+                if !next.is_null() && next as usize & 15 == 0 && n >= 8 { (buf, len, at, more) = (next, n, 0, false); continue; }
+            }
+            _ => {}
+        }
+        at += size;
+    }
+    std::ptr::null_mut()
 }
 
 /// Where translated code lies
@@ -154,4 +181,62 @@ pub fn shelf(p: &str, at: usize, room: usize) -> Option<usize> {
 /// Its pages need not be in memory: whoever wants one gets it again.
 pub fn rest(at: usize, n: usize) { unsafe { madvise(at as *mut c_void, n, 4); } }
 pub fn unshelf(at: usize, n: usize) { unsafe { mmap(at as *mut c_void, n, 0, 0x4032, -1, 0); } }
+}
+
+#[cfg(test)]
+mod list {
+    use super::fpsimd;
+    const NUMBERS: u32 = 0x4650_8001;
+    const OTHER: u32 = 0x4553_5201;
+    const MORE: u32 = 0x4558_5401;
+    /// 1024 bytes that lie as a list does
+    #[repr(C, align(16))]
+    struct List([u32; 256]);
+    impl List {
+        fn head(&mut self, at: usize, magic: u32, size: u32) { self.0[at / 4] = magic; self.0[at / 4 + 1] = size; }
+        fn more(&mut self, to: u64, n: u32) { self.head(0, MORE, 32); self.0[2..5].copy_from_slice(&[to as u32, (to >> 32) as u32, n]); }
+        fn start(&self) -> *const u8 { self.0.as_ptr().cast() }
+        /// Where v0 was found, counted from the start
+        fn find(&self, len: usize) -> Option<usize> { let v = unsafe { fpsimd(self.start(), len) }; if v.is_null() { None } else { Some(v as usize - self.start() as usize) } }
+    }
+    #[test]
+    fn the_numbers_come_first() {
+        let mut l = List([0; 256]);
+        l.head(0, NUMBERS, 528);
+        assert_eq!(l.find(1024), Some(16));
+    }
+    #[test]
+    fn the_numbers_come_later() {
+        let mut l = List([0; 256]);
+        l.head(0, OTHER, 16);
+        l.head(16, NUMBERS, 528);
+        assert_eq!(l.find(1024), Some(32));
+    }
+    #[test]
+    fn the_list_goes_on_elsewhere() {
+        let (mut l, mut far) = (List([0; 256]), List([0; 256]));
+        far.head(0, NUMBERS, 528);
+        l.more(far.start() as u64, 1024);
+        assert_eq!(unsafe { fpsimd(l.start(), 1024) } as usize, far.start() as usize + 16);
+        // in a circle
+        let at = far.start() as u64;
+        far.more(at, 1024);
+        assert!(unsafe { fpsimd(far.start(), 1024) }.is_null());
+    }
+    #[test]
+    fn a_broken_list_has_no_numbers() {
+        let mut l = List([0; 256]);
+        assert_eq!(l.find(1024), None);
+        assert_eq!(l.find(4), None);
+        // too short for them, cut off, not a multiple of 16, no length at all
+        for (size, len) in [(16, 1024), (528, 512), (536, 1024), (0, 1024)] {
+            l.head(0, NUMBERS, size);
+            assert_eq!(l.find(len), None, "{size} {len}");
+        }
+        // more of it at no place, and at a crooked one
+        for to in [0, 8] {
+            l.more(to, 1024);
+            assert_eq!(l.find(1024), None, "{to}");
+        }
+    }
 }
