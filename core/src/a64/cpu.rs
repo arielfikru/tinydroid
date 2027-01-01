@@ -315,6 +315,8 @@ fn system(c: &mut Cpu, i: u32) {
         // DC ZVA clears a 64 byte block; the other cache operations are moot
         // IC IVAU: somebody has written code
         if op1 == 3 && crn == 7 && crm == 5 && op2 == 1 { c.halt = true; super::jit::invalidate(c.x[t] & !63, 64); }
+        // IC IALLU and IALLUIS name no address: any of it may have been written
+        if op1 == 0 && crn == 7 && matches!(crm, 1 | 5) && op2 == 0 { c.halt = true; super::jit::invalidate(0, u64::MAX); }
         if op1 == 3 && crn == 7 && crm == 4 && op2 == 1 { let a = c.x[t] & !63; for k in 0..8 { c.st::<u64>(a + k * 8, 0); } }
         return;
     }
@@ -664,4 +666,19 @@ fn pair_v(c: &mut Cpu, i: u32) {
     if i >> 22 & 1 != 0 { let f = |c: &mut Cpu, a| match sz { 2 => [c.ld::<u32>(a) as u64, 0], 3 => [c.ld::<u64>(a), 0], _ => c.ld::<[u64; 2]>(a) }; c.v[t] = f(c, a); c.v[t2] = f(c, b); }
     else { let f = |c: &mut Cpu, a, t: usize| match sz { 2 => c.st(a, c.v[t][0] as u32), 3 => c.st(a, c.v[t][0]), _ => c.st(a, c.v[t]) }; f(c, a, t); f(c, b, t2); }
     if mode & 1 != 0 && c.stop.is_none() { c.wsp(n, base.wrapping_add(off)); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ic_of_everything_ends_the_run() {
+        // ic iallu, ic ialluis
+        for i in [0xd508_751fu32, 0xd508_711f] {
+            let mut c = Cpu::default();
+            system(&mut c, i);
+            assert!(c.halt, "{i:08x}");
+        }
+    }
 }

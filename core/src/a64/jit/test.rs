@@ -413,6 +413,27 @@ fn changes() {
     }
     assert!(jit().unwrap().stats.gone >= 200);
 }
+/// The same after IC IALLU and IALLUIS, which name no address.
+#[test]
+fn changes_anywhere() {
+    let _g = start(false);
+    let mut l = Lab::new();
+    let f = |k: u32| [0xd280_0000 | k << 5, 0xd65f_03c0];
+    for (round, ic) in [0xd508_751fu32, 0xd508_711f].into_iter().enumerate() {
+        assert_eq!(info::info(ic, 0).k, info::K::Stop, "{ic:08x}");
+        let round = round as u32;
+        l.put(&[0xaa1e_03fcu32, 0x9400_003f, 0xaa00_03e1, 0xb900_0062, ic, 0x9400_003b, 0xaa1c_03fe, HLT]);
+        unsafe { let p = (l.at + 0x100) as *mut u32; *p = f(round)[0]; *p.add(1) = f(round)[1]; }
+        jit().unwrap().forget(l.at, l.at + 16384);
+        let mut c = Cpu::default();
+        c.sp = l.base;
+        c.pc = l.at;
+        c.x[2] = f(round + 1000)[0] as u64;
+        c.x[3] = l.at + 0x100;
+        assert_eq!(run(&mut c, 10_000).0, Stop::Hle(0));
+        assert_eq!((c.x[1], c.x[0]), (round as u64, round as u64 + 1000), "{ic:08x}");
+    }
+}
 
 /// Threads that do the same things to the same memory at the same time, each in its own thread of this computer, half of them interpreted: nothing gets lost.
 #[test]
