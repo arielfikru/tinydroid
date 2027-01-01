@@ -86,7 +86,7 @@ fn system(i: u32) -> Info {
     if i >> 22 & 3 != 0 { return STOP; }
     match op0 {
         0 => if crn == 4 { SLOW } else { OP },
-        1 => match (op1, crn, crm, op2) { (3, 7, 4, 1) => Info { r: t, ..OP }, (3, 7, 5, 1) | (0, 7, 5, 0) => STOP, _ => OP },
+        1 => match (op1, crn, crm, op2) { (3, 7, 4, 1) => Info { r: t, ..OP }, (3, 7, 5, 1) | (0, 7, 1 | 5, 0) => STOP, _ => OP },
         // the thread's own pointer; the others are seldom
         3 if (op1, crn, crm, op2) == (3, 13, 0, 2) => if l == 1 { Info { w: t, ..OP } } else { Info { r: t, ..OP } },
         _ => if l == 1 { Info { w: t, ..SLOW } } else { STOP },
